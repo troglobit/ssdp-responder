@@ -29,6 +29,10 @@
 #include <sys/types.h>
 #include <sys/socket.h>
 
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
+
 static void split(char *url, char **server, uint16_t *port, char **location)
 {
 	char *ptr, *pptr;
@@ -111,7 +115,7 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 		return -1;
 	}
 
-	num = sendto(sd, buf, len, 0, ai->ai_addr, ai->ai_addrlen);
+	num = sendto(sd, buf, len, MSG_NOSIGNAL, ai->ai_addr, ai->ai_addrlen);
 	if (num < 0) {
 		warn("Failed sending HTTP GET /%s to %s:%d", location, host, port);
 		close(sd);
@@ -139,6 +143,9 @@ static int hello(struct addrinfo *ai, uint16_t port, char *location)
 
 	for (rp = ai; rp != NULL; rp = rp->ai_next) {
 		struct timeval timeout = { 0, 200000 };
+#ifdef SO_NOSIGPIPE
+		int on = 1;
+#endif
 
 		sd = socket(rp->ai_family, rp->ai_socktype, rp->ai_protocol);
 		if (sd == -1)
@@ -147,6 +154,12 @@ static int hello(struct addrinfo *ai, uint16_t port, char *location)
 		/* Attempt to adjust recv timeout */
 		if (setsockopt(sd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
 			warn("Failed setting recv() timeout");
+
+#ifdef SO_NOSIGPIPE
+		/* For systems without MSG_NOSIGNAL */
+		if (setsockopt(sd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on)) < 0)
+			warn("Failed setting SO_NOSIGPIPE");
+#endif
 
 		if (connect(sd, rp->ai_addr, rp->ai_addrlen) != -1)
 			break;	/* Success */
