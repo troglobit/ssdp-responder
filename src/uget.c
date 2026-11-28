@@ -126,7 +126,6 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 	pfd.events = POLLIN;
 	if (poll(&pfd, 1, 1000) < 0) {
 		warn("Server %s: %s", host, strerror(errno));
-		freeaddrinfo(ai);
 		close(sd);
 		return -1;
 	}
@@ -200,6 +199,7 @@ FILE *uget(char *url)
 		return NULL;
 
 	sd = hello(ai, port, location);
+	freeaddrinfo(ai);
 	if (-1 == sd)
 		return NULL;
 
