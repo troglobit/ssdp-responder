@@ -125,7 +125,7 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 	pfd.fd = sd;
 	pfd.events = POLLIN;
 	if (poll(&pfd, 1, 1000) < 0) {
-		warn("Server %s: %s", host, strerror(errno));
+		warn("Server %s", host);
 		close(sd);
 		return -1;
 	}
