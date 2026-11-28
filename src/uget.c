@@ -17,6 +17,7 @@
 
 #include <err.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <string.h>
@@ -35,6 +36,9 @@
 
 /* Device descriptions are a few kilobytes, give up on replies above this */
 #define MAX_REPLY_SIZE (1024 * 1024)
+
+/* Time to wait for a device to accept the connection, in milliseconds */
+#define CONNECT_TIMEOUT 2000
 
 static void split(char *url, char **server, uint16_t *port, char **location)
 {
@@ -136,12 +140,46 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 	return sd;
 }
 
+/* connect() that gives up after CONNECT_TIMEOUT or when a signal arrives */
+static int try_connect(int sd, struct sockaddr *addr, socklen_t len)
+{
+	struct pollfd pfd;
+	socklen_t elen;
+	int flags, rc, err = 0;
+
+	flags = fcntl(sd, F_GETFL);
+	if (flags < 0 || fcntl(sd, F_SETFL, flags | O_NONBLOCK) < 0)
+		return -1;
+
+	rc = connect(sd, addr, len);
+	if (rc < 0 && errno == EINPROGRESS) {
+		pfd.fd = sd;
+		pfd.events = POLLOUT;
+		rc = poll(&pfd, 1, CONNECT_TIMEOUT);
+		if (rc > 0) {
+			elen = sizeof(err);
+			rc = getsockopt(sd, SOL_SOCKET, SO_ERROR, &err, &elen);
+			if (!rc && err) {
+				errno = err;
+				rc = -1;
+			}
+		} else if (!rc) {
+			errno = ETIMEDOUT;
+			rc = -1;
+		}
+	}
+	if (rc < 0)
+		return -1;
+
+	return fcntl(sd, F_SETFL, flags);
+}
+
 static int hello(struct addrinfo *ai, uint16_t port, char *location)
 {
 	struct sockaddr_in *sin;
 	struct addrinfo *rp;
 	char host[20];
-	int sd;
+	int sd, intr;
 
 	for (rp = ai; rp != NULL; rp = rp->ai_next) {
 		struct timeval timeout = { 0, 200000 };
@@ -163,14 +201,17 @@ static int hello(struct addrinfo *ai, uint16_t port, char *location)
 			warn("Failed setting SO_NOSIGPIPE");
 #endif
 
-		if (connect(sd, rp->ai_addr, rp->ai_addrlen) != -1)
+		if (try_connect(sd, rp->ai_addr, rp->ai_addrlen) != -1)
 			break;	/* Success */
+		intr = errno == EINTR;
 
 		sin = (struct sockaddr_in *)rp->ai_addr;
 		inet_ntop(AF_INET, &sin->sin_addr, host, sizeof(host));
 		warn("Failed connecting to %s:%d", host, ntohs(sin->sin_port));
 
 		close(sd);
+		if (intr)
+			return -1;	/* Interrupted, do not try the next address */
 	}
 
 	if (rp == NULL)

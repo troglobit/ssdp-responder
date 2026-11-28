@@ -1,11 +1,13 @@
 """Check that uget sends complete HTTP requests for short and long device URLs,
 rejects a URL whose request would not fit, without sending anything, fetches a
-large response in full, gives up on an oversized one, and fails cleanly when it
-cannot create or write the temporary file for the response."""
+large response in full, gives up on an oversized one, reports a refused
+connection, and fails cleanly when it cannot create or write the temporary file
+for the response."""
 
 import socket
 import subprocess
 import sys
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Event, Thread
 
@@ -26,8 +28,8 @@ def description(path):
 
 class Device(BaseHTTPRequestHandler):
     timeout = 5
-    # Send each response in one write, so a client that hangs up after the
-    # first bytes does not make the next write fail.
+    # Buffered, so that header and body leave in one write unless do_GET
+    # sends the body in parts.
     wbufsize = -1
 
     def parse_request(self):
@@ -55,7 +57,14 @@ class Device(BaseHTTPRequestHandler):
         self.send_response(200)
         self.end_headers()
         try:
-            self.wfile.write(description(self.path))
+            body = description(self.path)
+            if self.path == "/large.xml":
+                # Send it in two parts with a pause, like a slow device.
+                self.wfile.write(body[:len(body) // 2])
+                self.wfile.flush()
+                time.sleep(0.02)
+                body = body[len(body) // 2:]
+            self.wfile.write(body)
             self.wfile.flush()
         except ConnectionError:
             self.server.hung_up.set()
@@ -99,8 +108,9 @@ def main():
             if len(server.requests) != seen:
                 sys.exit("uget sent a request for the overlong path")
 
-            # A large description must be fetched in full.  An oversized one
-            # must be given up on, and without reading it to the end first.
+            # A large description, sent in two parts, must be fetched in full.
+            # An oversized one must be given up on, and without reading it to
+            # the end first.
             proc = run([sys.argv[1], base + "/large.xml"])
             if proc.returncode != 0 or proc.stdout != description("/large.xml"):
                 sys.exit("uget did not fetch the large description"
@@ -112,6 +122,17 @@ def main():
                          f" (exit status {proc.returncode})")
             if not server.hung_up.wait(5):
                 sys.exit("uget did not stop reading the oversized description")
+
+            # A refused connection must be reported as such.
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                refused = f"http://127.0.0.1:{sock.getsockname()[1]}{paths[0]}"
+                proc = run([sys.argv[1], refused], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"Failed connecting" not in proc.stderr
+                    or b"Connection refused" not in proc.stderr):
+                sys.exit("uget did not report the refused connection"
+                         f" (exit status {proc.returncode})")
 
             # With no descriptor left for the temporary file, uget must fail
             # instead of crashing.  stdin, stdout and stderr take 0-2 and the
