@@ -15,12 +15,14 @@
  * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.a
  */
 
+#include <ctype.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
 #include <poll.h>
 #include <string.h>
+#include <strings.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -40,41 +42,49 @@
 /* Time to wait for a device to accept the connection, in milliseconds */
 #define CONNECT_TIMEOUT 2000
 
-static void split(char *url, char **server, uint16_t *port, char **location)
+/*
+ * Split http://host[:port][/path] into its parts.  The URL is left as it
+ * is, the caller may want to print it.  Other schemes, userinfo and IPv6
+ * addresses are refused, they cannot be fetched from here.
+ */
+static int split(char *url, char *host, size_t len, uint16_t *port, char **location)
 {
-	char *ptr, *pptr;
+	unsigned long num = 80;
+	char *ptr;
+	size_t hlen;
 
-	if (!url)
-		return;
+	if (!url || strncasecmp(url, "http://", 7))
+		return -1;
+	url += 7;
 
-	ptr = strstr(url, "://");
-	if (!ptr)
-		ptr = url;
-	else
-		ptr += 3;
-	*server = ptr;
+	/* The host ends at the port, at the path, or with the URL */
+	hlen = strcspn(url, ":/?#");
+	if (!hlen || hlen >= len || memchr(url, '@', hlen))
+		return -1;
+	memcpy(host, url, hlen);
+	host[hlen] = 0;
 
-	ptr = strchr(ptr, ':');
-	if (ptr) {
-		*ptr++ = 0;
-		pptr = ptr;
-	} else {
-		ptr = *server;
-		if (!strncmp(url, "http://", 7))
-			pptr = "80";
-		else
-			pptr = "443";
+	ptr = &url[hlen];
+	if (*ptr == ':') {
+		if (!isdigit((unsigned char)ptr[1]))
+			return -1;
+
+		num = strtoul(&ptr[1], &ptr, 10);
+		if (num < 1 || num > 65535)
+			return -1;
 	}
 
-	ptr = strchr(ptr, '/');
-	if (!ptr)
-		return;
+	/* Nothing but the path may follow, not even a query on its own */
+	if (*ptr && *ptr != '/')
+		return -1;
+	*port = num;
 
-	*ptr++ = 0;
+	/* The request line adds the leading slash, also for an empty path */
+	if (*ptr == '/')
+		ptr++;
 	*location = ptr;
 
-	if (pptr)
-		*port = atoi(pptr);
+	return 0;
 }
 
 static int nslookup(char *server, uint16_t port, struct addrinfo **result)
@@ -230,15 +240,15 @@ FILE *uget(char *url)
 	size_t len = 0, hlen = 0;
 	uint16_t port = 80;
 	FILE *fp;
-	char *server = NULL, *location = NULL;
+	char *location;
 	char *ptr;
+	char server[256];
 	char head[4096];
 	char buf[256];
 	int header = 1, code = 0;
 	int sd;
 
-	split(url, &server, &port, &location);
-	if (!server || !location)
+	if (split(url, server, sizeof(server), &port, &location))
 		return NULL;
 
 	if (nslookup(server, port, &ai))
@@ -332,7 +342,7 @@ int main(int argc, char *argv[])
 
 	fp = uget(argv[1]);
 	if (!fp)
-		return 1;
+		errx(1, "Failed fetching %s", argv[1]);
 
 	while (fgets(buf, sizeof(buf), fp))
 		fputs(buf, stdout);

@@ -1,8 +1,8 @@
 """Check uget against a local HTTP server: complete requests for short and long
-device URLs, a URL whose request would not fit, a header that arrives in parts,
-a header that is too long, a reply other than 200, large and oversized
-descriptions, a refused connection, a device that stays silent, and failure to
-create or write the temporary file."""
+device URLs, URLs that must be refused or whose request would not fit, a header
+that arrives in parts, a header that is too long, a reply other than 200, large
+and oversized descriptions, a refused connection, a device that stays silent,
+and failure to create or write the temporary file."""
 
 import socket
 import subprocess
@@ -121,12 +121,44 @@ def main():
                              f" (exit status {proc.returncode})")
 
             seen = len(server.requests)
-            proc = run([sys.argv[1], base + too_long])
-            if proc.returncode != 1 or proc.stdout:
+            proc = run([sys.argv[1], base + too_long], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"URL too long" not in proc.stderr):
                 sys.exit(f"uget did not reject the {len(too_long)} character path"
                          f" (exit status {proc.returncode})")
             if len(server.requests) != seen:
                 sys.exit("uget sent a request for the overlong path")
+
+            # The scheme may be in upper case and the path may be missing.
+            port = server.server_port
+            for url, path in ((f"HTTP://127.0.0.1:{port}{paths[0]}", paths[0]),
+                              (f"http://127.0.0.1:{port}", "/")):
+                proc = run([sys.argv[1], url])
+                if proc.returncode != 0 or proc.stdout != description(path):
+                    sys.exit(f"uget did not fetch {url}"
+                             f" (exit status {proc.returncode})")
+
+            # What cannot be fetched must be refused before anything is looked
+            # up or sent, not taken for something else: https, a port that is
+            # out of range or not just digits, user information, no host, and
+            # a query where the path should begin.
+            seen = len(server.requests)
+            for url in (f"https://127.0.0.1:{port}{paths[0]}",
+                        f"http://127.0.0.1:{port + 65536}{paths[0]}",
+                        f"http://127.0.0.1:65536{paths[0]}",
+                        f"http://127.0.0.1:{port}x{paths[0]}",
+                        f"http://127.0.0.1:+{port}{paths[0]}",
+                        f"http://user@127.0.0.1:{port}{paths[0]}",
+                        f"http://:{port}{paths[0]}",
+                        f"http://127.0.0.1?{port}{paths[0]}"):
+                proc = run([sys.argv[1], url], stderr=subprocess.PIPE)
+                # Only the line from main(), after the name of the program.
+                message = proc.stderr.split(b": ", 1)[-1]
+                if (proc.returncode != 1 or proc.stdout
+                        or len(server.requests) != seen
+                        or message != f"Failed fetching {url}\n".encode()):
+                    sys.exit(f"uget did not refuse {url}"
+                             f" (exit status {proc.returncode})")
 
             # The header may be longer than what uget reads at a time and
             # arrive in parts.
@@ -168,6 +200,10 @@ def main():
                     or b"Connection refused" not in proc.stderr):
                 sys.exit("uget did not report the refused connection"
                          f" (exit status {proc.returncode})")
+
+            # The URL itself must be left as it was, for the caller to print.
+            if f"Failed fetching {refused}\n".encode() not in proc.stderr:
+                sys.exit("uget changed the URL it was given")
 
             # So must a device that accepts the connection and stays silent.
             with socket.socket() as sock:
