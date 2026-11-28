@@ -227,13 +227,14 @@ FILE *uget(char *url)
 {
 	struct addrinfo *ai;
 	ssize_t num;
-	size_t len = 0;
+	size_t len = 0, hlen = 0;
 	uint16_t port = 80;
 	FILE *fp;
 	char *server = NULL, *location = NULL;
 	char *ptr;
+	char head[4096];
 	char buf[256];
-	int header = 1;
+	int header = 1, code = 0;
 	int sd;
 
 	split(url, &server, &port, &location);
@@ -262,10 +263,17 @@ FILE *uget(char *url)
 
 		buf[num] = 0;
 		if (header) {
-			if (!strstr(buf, "200 OK"))
+			/* The header may be long and arrive in parts */
+			if (hlen + num >= sizeof(head))
 				break;
-			ptr = strstr(buf, "\r\n\r\n");
+			memcpy(&head[hlen], buf, num + 1);
+			hlen += num;
+
+			ptr = strstr(head, "\r\n\r\n");
 			if (!ptr)
+				continue;
+
+			if (sscanf(head, "HTTP/%*u.%*u %3d", &code) != 1 || code != 200)
 				break;
 
 			ptr += 4;
@@ -278,6 +286,16 @@ FILE *uget(char *url)
 
 	if (len > MAX_REPLY_SIZE) {
 		warnx("Reply from %s:%d is too large, skipping", server, port);
+		close(sd);
+		fclose(fp);
+		return NULL;
+	}
+
+	if (header) {
+		if (code > 0)
+			warnx("HTTP status %d from %s:%d, skipping", code, server, port);
+		else
+			warnx("No valid HTTP reply from %s:%d, skipping", server, port);
 		close(sd);
 		fclose(fp);
 		return NULL;

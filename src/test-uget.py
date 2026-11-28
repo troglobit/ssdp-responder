@@ -1,8 +1,8 @@
-"""Check that uget sends complete HTTP requests for short and long device URLs,
-rejects a URL whose request would not fit, without sending anything, fetches a
-large response in full, gives up on an oversized one, reports a refused
-connection, and fails cleanly when it cannot create or write the temporary file
-for the response."""
+"""Check uget against a local HTTP server: complete requests for short and long
+device URLs, a URL whose request would not fit, a header that arrives in parts,
+a header that is too long, a reply other than 200, large and oversized
+descriptions, a refused connection, a device that stays silent, and failure to
+create or write the temporary file."""
 
 import socket
 import subprocess
@@ -37,6 +37,12 @@ class Device(BaseHTTPRequestHandler):
         self.server.requests.append(self.raw_requestline)
         return super().parse_request()
 
+    def send_part(self):
+        # Send the header fields so far on their own, like a slow device.
+        self.flush_headers()
+        self.wfile.flush()
+        time.sleep(0.02)
+
     def do_GET(self):
         headers = {
             "Host": f"127.0.0.1:{self.server.server_port}",
@@ -50,11 +56,25 @@ class Device(BaseHTTPRequestHandler):
                 or any(self.headers.get(k) != v for k, v in headers.items())):
             self.send_error(400)
             return
+        if self.path == "/missing.xml":
+            # Only the status line counts, not a "200 OK" elsewhere.
+            self.send_error(404, "200 OK")
+            return
 
         if self.path == "/huge.xml":
             # Keep the kernel from buffering much of the oversized response.
             self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
         self.send_response(200)
+        if self.path == "/split.xml":
+            # Send the header in three parts: the second one is longer than
+            # the 255 bytes that uget reads at a time, and the CR LF that
+            # ends the header comes after another pause.
+            self.send_part()
+            self.send_header("X-Padding", "x" * 300)
+            self.send_part()
+        elif self.path == "/padded.xml":
+            # More header than uget accepts.
+            self.send_header("X-Padding", "x" * 4096)
         self.end_headers()
         try:
             body = description(self.path)
@@ -108,6 +128,21 @@ def main():
             if len(server.requests) != seen:
                 sys.exit("uget sent a request for the overlong path")
 
+            # The header may be longer than what uget reads at a time and
+            # arrive in parts.
+            proc = run([sys.argv[1], base + "/split.xml"])
+            if proc.returncode != 0 or proc.stdout != description("/split.xml"):
+                sys.exit("uget did not fetch the description with the split header"
+                         f" (exit status {proc.returncode})")
+
+            # Any reply other than 200 must be reported, not taken for an
+            # empty description.
+            proc = run([sys.argv[1], base + "/missing.xml"], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"HTTP status 404" not in proc.stderr):
+                sys.exit("uget did not report the 404 reply"
+                         f" (exit status {proc.returncode})")
+
             # A large description, sent in two parts, must be fetched in full.
             # An oversized one must be given up on, and without reading it to
             # the end first.
@@ -132,6 +167,24 @@ def main():
                     or b"Failed connecting" not in proc.stderr
                     or b"Connection refused" not in proc.stderr):
                 sys.exit("uget did not report the refused connection"
+                         f" (exit status {proc.returncode})")
+
+            # So must a device that accepts the connection and stays silent.
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                sock.listen(1)
+                silent = f"http://127.0.0.1:{sock.getsockname()[1]}{paths[0]}"
+                proc = run([sys.argv[1], silent], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"No valid HTTP reply" not in proc.stderr):
+                sys.exit("uget did not report the silent device"
+                         f" (exit status {proc.returncode})")
+
+            # And so must a header that is too long for uget.
+            proc = run([sys.argv[1], base + "/padded.xml"], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"No valid HTTP reply" not in proc.stderr):
+                sys.exit("uget did not reject the overlong header"
                          f" (exit status {proc.returncode})")
 
             # With no descriptor left for the temporary file, uget must fail
