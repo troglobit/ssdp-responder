@@ -1,6 +1,6 @@
 """Check that uget sends complete HTTP requests for short and long device URLs,
 rejects a URL whose request would not fit, without sending anything, and fails
-cleanly when it cannot create the temporary file for the response."""
+cleanly when it cannot create or write the temporary file for the response."""
 
 import subprocess
 import sys
@@ -33,9 +33,14 @@ class Device(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
+        body = f"<description>{self.path}</description>".encode()
+        if self.path == "/large.xml":
+            # Larger than the stdio buffer, so that writing it to the
+            # temporary file fails while the response is still being read.
+            body *= 512
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(f"<description>{self.path}</description>".encode())
+        self.wfile.write(body)
 
 
 def run(args, stderr=None):
@@ -84,6 +89,18 @@ def main():
                     or b"temporary file" not in proc.stderr):
                 sys.exit("uget did not fail cleanly without a temporary file"
                          f" (exit status {proc.returncode})")
+
+            # With file growth forbidden, writing the response to the temporary
+            # file fails and uget must report it instead of printing nothing.
+            # SIGXFSZ is ignored so the write fails with EFBIG instead of
+            # killing uget.
+            for path in (paths[0], "/large.xml"):
+                proc = run(["sh", "-c", 'trap "" XFSZ && ulimit -f 0 && exec "$0" "$1"',
+                            sys.argv[1], base + path], stderr=subprocess.PIPE)
+                if (proc.returncode != 1 or proc.stdout
+                        or b"writing temporary file" not in proc.stderr):
+                    sys.exit("uget did not report the failed write to its temporary file"
+                             f" for {path} (exit status {proc.returncode})")
         finally:
             server.shutdown()
             thread.join()

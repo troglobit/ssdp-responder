@@ -210,7 +210,7 @@ FILE *uget(char *url)
 		return NULL;
 	}
 
-	while ((num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
+	while (!ferror(fp) && (num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
 		buf[num] = 0;
 		if (header) {
 			if (!strstr(buf, "200 OK"))
@@ -226,6 +226,14 @@ FILE *uget(char *url)
 		}
 		fputs(buf, fp);
 	}
+
+	if (fflush(fp) || ferror(fp)) {
+		warn("Failed writing temporary file");
+		close(sd);
+		fclose(fp);
+		return NULL;
+	}
+
 	shutdown(sd, SHUT_RDWR);
 	close(sd);
 
