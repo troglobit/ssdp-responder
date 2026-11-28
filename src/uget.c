@@ -204,6 +204,12 @@ FILE *uget(char *url)
 		return NULL;
 
 	fp = tmpfile();
+	if (!fp) {
+		warn("Failed creating temporary file");
+		close(sd);
+		return NULL;
+	}
+
 	while ((num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
 		buf[num] = 0;
 		if (header) {
