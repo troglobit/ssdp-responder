@@ -1,11 +1,27 @@
 """Check that uget sends complete HTTP requests for short and long device URLs,
-rejects a URL whose request would not fit, without sending anything, and fails
-cleanly when it cannot create or write the temporary file for the response."""
+rejects a URL whose request would not fit, without sending anything, fetches a
+large response in full, gives up on an oversized one, and fails cleanly when it
+cannot create or write the temporary file for the response."""
 
+import socket
 import subprocess
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Thread
+from threading import Event, Thread
+
+
+def description(path):
+    body = f"<description>{path}</description>".encode()
+    if path == "/large.xml":
+        # Larger than the stdio buffer, so that writing it to the
+        # temporary file fails while the response is still being read.
+        body *= 512
+    elif path == "/huge.xml":
+        # Far more than the 1 MiB that uget accepts and than the socket
+        # buffers hold: the server can only send all of it if uget reads
+        # it all.
+        body *= (32 << 20) // len(body)
+    return body
 
 
 class Device(BaseHTTPRequestHandler):
@@ -33,14 +49,16 @@ class Device(BaseHTTPRequestHandler):
             self.send_error(400)
             return
 
-        body = f"<description>{self.path}</description>".encode()
-        if self.path == "/large.xml":
-            # Larger than the stdio buffer, so that writing it to the
-            # temporary file fails while the response is still being read.
-            body *= 512
+        if self.path == "/huge.xml":
+            # Keep the kernel from buffering much of the oversized response.
+            self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
         self.send_response(200)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(description(self.path))
+            self.wfile.flush()
+        except ConnectionError:
+            self.server.hung_up.set()
 
 
 def run(args, stderr=None):
@@ -61,6 +79,7 @@ def main():
 
     with HTTPServer(("127.0.0.1", 0), Device) as server:
         server.requests = []
+        server.hung_up = Event()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -68,7 +87,7 @@ def main():
             for path in paths:
                 proc = run([sys.argv[1], base + path])
                 if (proc.returncode != 0
-                        or proc.stdout != f"<description>{path}</description>".encode()):
+                        or proc.stdout != description(path)):
                     sys.exit(f"uget did not fetch the {len(path)} character path"
                              f" (exit status {proc.returncode})")
 
@@ -79,6 +98,20 @@ def main():
                          f" (exit status {proc.returncode})")
             if len(server.requests) != seen:
                 sys.exit("uget sent a request for the overlong path")
+
+            # A large description must be fetched in full.  An oversized one
+            # must be given up on, and without reading it to the end first.
+            proc = run([sys.argv[1], base + "/large.xml"])
+            if proc.returncode != 0 or proc.stdout != description("/large.xml"):
+                sys.exit("uget did not fetch the large description"
+                         f" (exit status {proc.returncode})")
+            proc = run([sys.argv[1], base + "/huge.xml"], stderr=subprocess.PIPE)
+            if (proc.returncode != 1 or proc.stdout
+                    or b"is too large" not in proc.stderr):
+                sys.exit("uget did not give up on the oversized description"
+                         f" (exit status {proc.returncode})")
+            if not server.hung_up.wait(5):
+                sys.exit("uget did not stop reading the oversized description")
 
             # With no descriptor left for the temporary file, uget must fail
             # instead of crashing.  stdin, stdout and stderr take 0-2 and the

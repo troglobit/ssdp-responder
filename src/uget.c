@@ -33,6 +33,9 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+/* Device descriptions are a few kilobytes, give up on replies above this */
+#define MAX_REPLY_SIZE (1024 * 1024)
+
 static void split(char *url, char **server, uint16_t *port, char **location)
 {
 	char *ptr, *pptr;
@@ -183,6 +186,7 @@ FILE *uget(char *url)
 {
 	struct addrinfo *ai;
 	ssize_t num;
+	size_t len = 0;
 	uint16_t port = 80;
 	FILE *fp;
 	char *server = NULL, *location = NULL;
@@ -211,6 +215,10 @@ FILE *uget(char *url)
 	}
 
 	while (!ferror(fp) && (num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
+		len += num;
+		if (len > MAX_REPLY_SIZE)
+			break;
+
 		buf[num] = 0;
 		if (header) {
 			if (!strstr(buf, "200 OK"))
@@ -225,6 +233,13 @@ FILE *uget(char *url)
 			continue;
 		}
 		fputs(buf, fp);
+	}
+
+	if (len > MAX_REPLY_SIZE) {
+		warnx("Reply from %s:%d is too large, skipping", server, port);
+		close(sd);
+		fclose(fp);
+		return NULL;
 	}
 
 	if (fflush(fp) || ferror(fp)) {
