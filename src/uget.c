@@ -42,6 +42,14 @@
 /* Time to wait for a device to accept the connection, in milliseconds */
 #define CONNECT_TIMEOUT 2000
 
+/* Decoder state for a body sent with Transfer-Encoding: chunked */
+struct chunk {
+	enum { CHUNK_OFF, CHUNK_SIZE, CHUNK_DATA, CHUNK_LAST, CHUNK_BAD } state;
+	char   line[32];	/* Line with the size of the chunk, in hex */
+	size_t pos;
+	size_t left;		/* Data left of the chunk */
+};
+
 /*
  * Split http://host[:port][/path] into its parts.  The URL is left as it
  * is, the caller may want to print it.  Other schemes, userinfo and IPv6
@@ -233,9 +241,81 @@ static int hello(struct addrinfo *ai, uint16_t port, char *location)
 	return get(sd, rp, host, port, location);
 }
 
+/* Does the header have a Transfer-Encoding field that lists chunked? */
+static int is_chunked(char *head)
+{
+	char *ptr = head;
+
+	while ((ptr = strstr(ptr, "\r\n"))) {
+		ptr += 2;
+		if (strncasecmp(ptr, "Transfer-Encoding:", 18))
+			continue;
+
+		for (ptr += 18; *ptr && *ptr != '\r'; ptr++) {
+			if (!strncasecmp(ptr, "chunked", 7))
+				return 1;
+		}
+	}
+
+	return 0;
+}
+
+/*
+ * Decode a part of a chunked body.  Each chunk is a line with its size
+ * in hex, that many bytes of data, and CR LF.  Size zero ends the body.
+ */
+static void dechunk(struct chunk *c, char *buf, size_t len, FILE *fp)
+{
+	size_t num;
+	char *end;
+	char ch;
+
+	while (len > 0 && (c->state == CHUNK_SIZE || c->state == CHUNK_DATA)) {
+		if (c->state == CHUNK_DATA) {
+			num = len < c->left ? len : c->left;
+			fwrite(buf, 1, num, fp);
+			buf += num;
+			len -= num;
+
+			c->left -= num;
+			if (!c->left)
+				c->state = CHUNK_SIZE;
+			continue;
+		}
+
+		ch = *buf++;
+		len--;
+		if (!c->pos) {
+			/* The CR LF that ends the data of the previous chunk */
+			if (ch == '\r' || ch == '\n')
+				continue;
+			if (!isxdigit((unsigned char)ch)) {
+				c->state = CHUNK_BAD;
+				continue;
+			}
+		}
+		if (ch != '\n') {
+			if (c->pos < sizeof(c->line) - 1)
+				c->line[c->pos++] = ch;
+			continue;
+		}
+
+		/* A size that overflows or fills the line cannot be used */
+		c->line[c->pos] = 0;
+		c->pos   = 0;
+		errno    = 0;
+		c->left  = strtoul(c->line, &end, 16);
+		if (errno || end == &c->line[sizeof(c->line) - 1])
+			c->state = CHUNK_BAD;
+		else
+			c->state = c->left ? CHUNK_DATA : CHUNK_LAST;
+	}
+}
+
 FILE *uget(char *url)
 {
 	struct addrinfo *ai;
+	struct chunk chunk;
 	ssize_t num;
 	size_t len = 0, hlen = 0;
 	uint16_t port = 80;
@@ -266,12 +346,14 @@ FILE *uget(char *url)
 		return NULL;
 	}
 
+	memset(&chunk, 0, sizeof(chunk));
 	while (!ferror(fp) && (num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
 		len += num;
 		if (len > MAX_REPLY_SIZE)
 			break;
 
 		buf[num] = 0;
+		ptr = buf;
 		if (header) {
 			/* The header may be long and arrive in parts */
 			if (hlen + num >= sizeof(head))
@@ -286,12 +368,24 @@ FILE *uget(char *url)
 			if (sscanf(head, "HTTP/%*u.%*u %3d", &code) != 1 || code != 200)
 				break;
 
+			ptr[2] = 0;
+			if (is_chunked(head))
+				chunk.state = CHUNK_SIZE;
+
+			/* The body starts with what came after the header */
 			ptr += 4;
-			fputs(ptr, fp);
+			num  = &head[hlen] - ptr;
 			header = 0;
+		}
+
+		if (chunk.state == CHUNK_OFF) {
+			fputs(ptr, fp);
 			continue;
 		}
-		fputs(buf, fp);
+
+		dechunk(&chunk, ptr, num, fp);
+		if (chunk.state == CHUNK_LAST || chunk.state == CHUNK_BAD)
+			break;
 	}
 
 	if (len > MAX_REPLY_SIZE) {
@@ -301,8 +395,8 @@ FILE *uget(char *url)
 		return NULL;
 	}
 
-	if (header) {
-		if (code > 0)
+	if (header || chunk.state == CHUNK_BAD) {
+		if (header && code > 0)
 			warnx("HTTP status %d from %s:%d, skipping", code, server, port);
 		else
 			warnx("No valid HTTP reply from %s:%d, skipping", server, port);

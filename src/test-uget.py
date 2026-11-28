@@ -1,8 +1,8 @@
 """Check uget against a local HTTP server: complete requests for short and long
 device URLs, URLs that must be refused or whose request would not fit, a header
-that arrives in parts, a header that is too long, a reply other than 200, large
-and oversized descriptions, a refused connection, a device that stays silent,
-and failure to create or write the temporary file."""
+that arrives in parts, a header that is too long, a reply other than 200, a
+chunked description, large and oversized descriptions, a refused connection, a
+device that stays silent, and failure to create or write the temporary file."""
 
 import socket
 import subprocess
@@ -18,12 +18,28 @@ def description(path):
         # Larger than the stdio buffer, so that writing it to the
         # temporary file fails while the response is still being read.
         body *= 512
+    elif path == "/chunked.xml":
+        # Enough for chunks longer than what uget reads at a time.
+        body *= 64
+    elif path == "/fields.xml":
+        # The start of the body, although it looks like a header field.
+        body = b"Transfer-Encoding: chunked\r\n" + body
     elif path == "/huge.xml":
         # Far more than the 1 MiB that uget accepts and than the socket
         # buffers hold: the server can only send all of it if uget reads
         # it all.
         body *= (32 << 20) // len(body)
     return body
+
+
+def chunked(body):
+    """Encode a body in chunks of growing size, each after a line with its size
+    in hex and a long chunk extension, and end it with a trailer field."""
+    out, size = b"", 27
+    while body:
+        out += b"%X;ext=%s\r\n%s\r\n" % (len(body[:size]), b"x" * 40, body[:size])
+        body, size = body[size:], size * 3
+    return out + b"0\r\nX-Trailer: 1\r\n\r\n"
 
 
 class Device(BaseHTTPRequestHandler):
@@ -75,16 +91,28 @@ class Device(BaseHTTPRequestHandler):
         elif self.path == "/padded.xml":
             # More header than uget accepts.
             self.send_header("X-Padding", "x" * 4096)
+        elif self.path in ("/chunked.xml", "/unchunked.xml", "/zeros.xml"):
+            # Field name and coding are case-insensitive.
+            self.send_header("transfer-encoding", "Chunked")
         self.end_headers()
         try:
             body = description(self.path)
+            cut = 0
             if self.path == "/large.xml":
                 # Send it in two parts with a pause, like a slow device.
-                self.wfile.write(body[:len(body) // 2])
+                cut = len(body) // 2
+            elif self.path == "/chunked.xml":
+                # The same for a chunked body, cut inside its first size line.
+                body = chunked(body)
+                cut = 1
+            elif self.path == "/zeros.xml":
+                # One chunk whose size has more digits than uget takes in.
+                body = b"%040X\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+            if cut:
+                self.wfile.write(body[:cut])
                 self.wfile.flush()
                 time.sleep(0.02)
-                body = body[len(body) // 2:]
-            self.wfile.write(body)
+            self.wfile.write(body[cut:])
             self.wfile.flush()
         except ConnectionError:
             self.server.hung_up.set()
@@ -173,6 +201,26 @@ def main():
             if (proc.returncode != 1 or proc.stdout
                     or b"HTTP status 404" not in proc.stderr):
                 sys.exit("uget did not report the 404 reply"
+                         f" (exit status {proc.returncode})")
+
+            # A chunked description must be decoded, also when a size line
+            # arrives in two parts.  A body that is not what its header says,
+            # or has a size that cannot be read, must be reported.
+            proc = run([sys.argv[1], base + "/chunked.xml"])
+            if proc.returncode != 0 or proc.stdout != description("/chunked.xml"):
+                sys.exit("uget did not decode the chunked description"
+                         f" (exit status {proc.returncode})")
+            for path in ("/unchunked.xml", "/zeros.xml"):
+                proc = run([sys.argv[1], base + path], stderr=subprocess.PIPE)
+                if (proc.returncode != 1 or proc.stdout
+                        or b"No valid HTTP reply" not in proc.stderr):
+                    sys.exit(f"uget did not report the chunked body of {path}"
+                             f" (exit status {proc.returncode})")
+
+            # Only the header can make a body chunked, not text that follows it.
+            proc = run([sys.argv[1], base + "/fields.xml"])
+            if proc.returncode != 0 or proc.stdout != description("/fields.xml"):
+                sys.exit("uget took the start of the body for a header field"
                          f" (exit status {proc.returncode})")
 
             # A large description, sent in two parts, must be fetched in full.
