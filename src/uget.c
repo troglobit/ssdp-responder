@@ -93,8 +93,8 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 {
 	struct pollfd pfd;
 	ssize_t num;
-	size_t len;
-	char buf[256];
+	char buf[1024];
+	int len;
 
 	len = snprintf(buf, sizeof(buf), "GET /%s HTTP/1.1\r\n"
 		       "Host: %s:%d\r\n"
@@ -105,6 +105,11 @@ static int get(int sd, struct addrinfo *ai, char *host, uint16_t port, char *loc
 		       "User-Agent: ssdp-scan/1.0 UPnP/1.0\r\n"
 		       "\r\n",
 		       location, host, port);
+	if (len < 0 || (size_t)len >= sizeof(buf)) {
+		warnx("URL too long, skipping HTTP GET to %s:%d", host, port);
+		close(sd);
+		return -1;
+	}
 
 	num = sendto(sd, buf, len, 0, ai->ai_addr, ai->ai_addrlen);
 	if (num < 0) {
