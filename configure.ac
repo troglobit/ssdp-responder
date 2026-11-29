@@ -36,6 +36,7 @@ PKG_PROG_PKG_CONFIG
 
 # Check if some func is not in libc
 AC_CHECK_LIB([util], [pidfile])
+AC_SEARCH_LIBS([clock_gettime], [rt])
 
 # Check for Linux Netlink support
 AC_CHECK_HEADERS([linux/netlink.h linux/rtnetlink.h termios.h])

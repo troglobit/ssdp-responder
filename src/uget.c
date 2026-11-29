@@ -26,6 +26,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -41,6 +42,9 @@
 
 /* Time to wait for a device to accept the connection, in milliseconds */
 #define CONNECT_TIMEOUT 2000
+
+/* Time allowed for reading the reply of a device, in milliseconds */
+#define REPLY_TIMEOUT 3000
 
 /* Decoder state for a body sent with Transfer-Encoding: chunked */
 struct chunk {
@@ -312,10 +316,23 @@ static void dechunk(struct chunk *c, char *buf, size_t len, FILE *fp)
 	}
 }
 
+/* Milliseconds on a clock that is not affected when the time is set */
+static long long now(void)
+{
+	struct timespec ts;
+
+	/* Without such a clock no reply is late */
+	if (clock_gettime(CLOCK_MONOTONIC, &ts))
+		return 0;
+
+	return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
+
 FILE *uget(char *url)
 {
 	struct addrinfo *ai;
 	struct chunk chunk;
+	long long start;
 	ssize_t num;
 	size_t len = 0, hlen = 0;
 	uint16_t port = 80;
@@ -325,7 +342,7 @@ FILE *uget(char *url)
 	char server[256];
 	char head[4096];
 	char buf[256];
-	int header = 1, code = 0;
+	int header = 1, code = 0, late = 0;
 	int sd;
 
 	if (split(url, server, sizeof(server), &port, &location))
@@ -346,11 +363,18 @@ FILE *uget(char *url)
 		return NULL;
 	}
 
+	start = now();
 	memset(&chunk, 0, sizeof(chunk));
 	while (!ferror(fp) && (num = recv(sd, buf, sizeof(buf) - 1, 0)) > 0) {
 		len += num;
 		if (len > MAX_REPLY_SIZE)
 			break;
+
+		/* A device may go on sending for ever, a little at a time */
+		if (now() - start > REPLY_TIMEOUT) {
+			late = 1;
+			break;
+		}
 
 		buf[num] = 0;
 		ptr = buf;
@@ -390,6 +414,13 @@ FILE *uget(char *url)
 
 	if (len > MAX_REPLY_SIZE) {
 		warnx("Reply from %s:%d is too large, skipping", server, port);
+		close(sd);
+		fclose(fp);
+		return NULL;
+	}
+
+	if (late) {
+		warnx("Reply from %s:%d takes too long, skipping", server, port);
 		close(sd);
 		fclose(fp);
 		return NULL;

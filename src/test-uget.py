@@ -2,7 +2,8 @@
 device URLs, URLs that must be refused or whose request would not fit, a header
 that arrives in parts, a header that is too long, a reply other than 200, a
 chunked description, large and oversized descriptions, a refused connection, a
-device that stays silent, and failure to create or write the temporary file."""
+device that stays silent, a device that does not stop sending, and failure to
+create or write the temporary file."""
 
 import socket
 import subprocess
@@ -59,6 +60,27 @@ class Device(BaseHTTPRequestHandler):
         self.wfile.flush()
         time.sleep(0.02)
 
+    def drip(self, body):
+        # Send the body again and again, until uget hangs up or six seconds
+        # have passed.  uget takes 200 ms of silence for the end of a reply;
+        # the pauses here are far shorter, unless this machine is too busy:
+        # report the longest one.  The body is written to the socket itself:
+        # a write that fails would stay in the buffer of wfile and fail once
+        # more, with a traceback, when the request is finished.
+        self.wfile.flush()
+        start = last = time.monotonic()
+        longest = 0
+        try:
+            while last - start < 6:
+                self.request.sendall(body)
+                time.sleep(0.02)
+                now = time.monotonic()
+                longest = max(longest, now - last)
+                last = now
+        finally:
+            self.server.longest = longest
+            self.server.reported.set()
+
     def do_GET(self):
         headers = {
             "Host": f"127.0.0.1:{self.server.server_port}",
@@ -108,6 +130,10 @@ class Device(BaseHTTPRequestHandler):
             elif self.path == "/zeros.xml":
                 # One chunk whose size has more digits than uget takes in.
                 body = b"%040X\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+            elif self.path == "/slow.xml":
+                # A device that does not stop sending.
+                self.drip(body)
+                return
             if cut:
                 self.wfile.write(body[:cut])
                 self.wfile.flush()
@@ -118,10 +144,10 @@ class Device(BaseHTTPRequestHandler):
             self.server.hung_up.set()
 
 
-def run(args, stderr=None):
+def run(args, stderr=None, timeout=5):
     try:
         return subprocess.run(args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                              stderr=stderr, timeout=5)
+                              stderr=stderr, timeout=timeout)
     except subprocess.TimeoutExpired:
         sys.exit(f"uget timed out fetching {args[-1][:80]}")
 
@@ -137,6 +163,8 @@ def main():
     with HTTPServer(("127.0.0.1", 0), Device) as server:
         server.requests = []
         server.hung_up = Event()
+        server.longest = 0
+        server.reported = Event()
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -270,6 +298,23 @@ def main():
                     or b"No valid HTTP reply" not in proc.stderr):
                 sys.exit("uget did not reject the overlong header"
                          f" (exit status {proc.returncode})")
+
+            # A device that goes on sending must be given up on after three
+            # seconds.  When this machine is too busy, the device cannot send
+            # in time and uget takes a long pause for the end of the reply:
+            # that says nothing, so ask the device before blaming uget.
+            start = time.monotonic()
+            proc = run([sys.argv[1], base + "/slow.xml"], stderr=subprocess.PIPE,
+                       timeout=15)
+            took = time.monotonic() - start
+            if (proc.returncode != 1 or proc.stdout or took < 2.9
+                    or b"takes too long" not in proc.stderr):
+                server.reported.wait(15)
+                if server.longest < 0.1:
+                    sys.exit("uget did not give up on the slow device after three"
+                             f" seconds (exit status {proc.returncode},"
+                             f" {took:.1f} s)")
+                print("machine too busy to check uget against a slow device")
 
             # With no descriptor left for the temporary file, uget must fail
             # instead of crashing.  stdin, stdout and stderr take 0-2 and the
