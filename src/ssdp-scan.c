@@ -23,6 +23,11 @@
 # include <termios.h>
 #endif
 
+/* Devices to remember at most; a reply from any other is handled as if new */
+#define MAX_LOCATIONS 1024
+
+/* Rounds of M-SEARCH before the description of a listed device is fetched again */
+#define REFETCH_ROUNDS 16
 
 struct host {
 	LIST_ENTRY(host) link;
@@ -31,7 +36,22 @@ struct host {
 	char *url;
 };
 
+/*
+ * A device that has replied, known by the LOCATION of its description and
+ * by its server string: devices without a usable LOCATION may all send the
+ * same one.
+ */
+struct loc {
+	LIST_ENTRY(loc) link;
+
+	char *url;
+	char *srv;
+	unsigned int next;	/* No fetch of the description before this round */
+	int shown;		/* Listed, by name or by server string */
+};
+
 LIST_HEAD(, host) hl = LIST_HEAD_INITIALIZER();
+LIST_HEAD(, loc) ll = LIST_HEAD_INITIALIZER();
 
 volatile sig_atomic_t running = 1;
 #ifdef HAVE_TERMIOS_H
@@ -40,6 +60,7 @@ struct termios term;
 static int atty;
 static int json;
 static int once;
+static unsigned int rounds;	/* Rounds of M-SEARCH after the first */
 
 extern FILE *uget(char *url);
 
@@ -99,6 +120,40 @@ static int host(char *name, char *url)
 	LIST_INSERT_HEAD(&hl, h, link);
 
 	return 0;
+}
+
+/* Find a device among those that have replied, or add it */
+static struct loc *lookup(char *url, char *srv)
+{
+	static size_t num;
+	struct loc *l;
+
+	LIST_FOREACH(l, &ll, link) {
+		if (!strcmp(l->url, url) && !strcmp(l->srv, srv))
+			return l;
+	}
+
+	/* Not remembered when the list is full, or without memory */
+	if (num >= MAX_LOCATIONS)
+		return NULL;
+
+	l = calloc(1, sizeof(*l));
+	if (!l)
+		return NULL;
+
+	l->url = strdup(url);
+	l->srv = strdup(srv);
+	if (!l->url || !l->srv) {
+		free(l->url);
+		free(l->srv);
+		free(l);
+		return NULL;
+	}
+
+	LIST_INSERT_HEAD(&ll, l, link);
+	num++;
+
+	return l;
 }
 
 static void progress(void)
@@ -232,8 +287,18 @@ static void print(char *name, char *url)
 static void printsrv(char *srv, char *loc)
 {
 	char *name = NULL, *url = NULL;
+	struct loc *l;
 	char *copy;
 	FILE *fp;
+
+	/*
+	 * A device replies to every M-SEARCH.  Once it is listed by name its
+	 * description is not fetched again for REFETCH_ROUNDS rounds; after
+	 * that, a fetch serves to notice a new name.
+	 */
+	l = lookup(loc, srv);
+	if (l && rounds < l->next)
+		return;
 
 	/* Save copy in case of short/empty presentationURL */
 	copy = strdup(loc);
@@ -246,7 +311,11 @@ static void printsrv(char *srv, char *loc)
 	fp = uget(loc);
 	if (!fp) {
 	fallback:
-		print(trim(srv), trim(loc));
+		/* Once is enough, and a device already listed needs no such line */
+		if (!l || !l->shown)
+			print(trim(srv), trim(loc));
+		if (l)
+			l->shown = 1;
 		free(copy);
 		return;
 	}
@@ -280,6 +349,10 @@ static void printsrv(char *srv, char *loc)
 
 	if (!host(name, url))
 		print(name, url);
+	if (l) {
+		l->shown = 1;
+		l->next = rounds + REFETCH_ROUNDS;
+	}
 
 	free(copy);
 }
@@ -403,8 +476,10 @@ int main(int argc, char *argv[])
 			break;
 
 		case 0:
-			if (!(throttle++ % 20))
+			if (!(throttle++ % 20)) {
+				rounds++;
 				ssdp_foreach(ssdp_scan, 0);
+			}
 			break;
 
 		default:
